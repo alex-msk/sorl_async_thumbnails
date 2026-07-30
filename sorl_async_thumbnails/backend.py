@@ -1,22 +1,23 @@
+from django.core.cache import cache
 from sorl.thumbnail.base import ThumbnailBackend
 from sorl.thumbnail import default
 from sorl.thumbnail.images import ImageFile
-from .conf import settings as at_settings
 from sorl.thumbnail.conf import settings, defaults as default_settings
-from .tasks import create_thumbnail
+
+from .conf import settings as at_settings
+from .tasks import create_thumbnail, pending_lock_key
+
 
 class AsyncImageFile(ImageFile):
     is_available = False
 
-    
-
 
 class AsyncThumbnailBackend(ThumbnailBackend):
     def get_thumbnail(self, file_, geometry_string, **options):
-            
-        _generate_async=False
-        if at_settings.ASYNC_THUMBNAILS_BY_DEFAULT == True:
-            _generate_async=True
+
+        _generate_async = False
+        if at_settings.ASYNC_THUMBNAILS_BY_DEFAULT is True:
+            _generate_async = True
 
         if str(options.get('create_async', '')).lower() == 'true':
             _generate_async = True
@@ -43,9 +44,8 @@ class AsyncThumbnailBackend(ThumbnailBackend):
                 options.setdefault(key, value)
 
         # If generating thumbnail not in async mode
-        if _generate_async == False:
-            t = super().get_thumbnail(source, geometry_string, **options)
-            return t
+        if _generate_async is False:
+            return super().get_thumbnail(source, geometry_string, **options)
 
         name = self._get_thumbnail_filename(source, geometry_string, options)
         thumbnail = AsyncImageFile(name, default.storage)
@@ -53,33 +53,45 @@ class AsyncThumbnailBackend(ThumbnailBackend):
 
         if cached:
             cached_wrapped = cached
-            # TODO: Переделать
+            # TODO: refactor class swap
             cached_wrapped.__class__ = AsyncImageFile
             cached_wrapped.is_available = True
             return cached_wrapped
-        
-        # Return placeholder
+
+        # Thumbnail file exists but kvstore entry is missing (cleared cache,
+        # another worker, etc.). Rehydrate sync without enqueueing Celery.
+        if not settings.THUMBNAIL_FORCE_OVERWRITE and thumbnail.exists():
+            synced = super().get_thumbnail(source, geometry_string, **options)
+            synced_wrapped = synced
+            synced_wrapped.__class__ = AsyncImageFile
+            synced_wrapped.is_available = True
+            return synced_wrapped
+
+        # Return placeholder while generation runs in the background
         if at_settings.ASYNC_THUMBNAILS_PLACEHOLDER:
-            static_storage=at_settings.ASYNC_THUMBNAILS_STATICFILES_STORAGE
-            placeholder_image = AsyncImageFile(static_storage.location + at_settings.ASYNC_THUMBNAILS_PLACEHOLDER_STATICFILE, 
-                                          storage=static_storage)
-            
+            static_storage = at_settings.ASYNC_THUMBNAILS_STATICFILES_STORAGE
+            placeholder_image = AsyncImageFile(
+                static_storage.location + at_settings.ASYNC_THUMBNAILS_PLACEHOLDER_STATICFILE,
+                storage=static_storage,
+            )
+
             if at_settings.ASYNC_THUMBNAILS_GENERATE_PLACEHOLDER_THUMB:
-                # Not the best solution as it generates a GET request to the storage, 
-                # but unfortunately sorl.thumbnail doesn't allow you to 
+                # Not the best solution as it generates a GET request to the storage,
+                # but unfortunately sorl.thumbnail doesn't allow you to
                 # create thumbnails from static files.
-
-                thumbnail_placeholder = super().get_thumbnail(placeholder_image, geometry_string, **options)
-                thumbnail_placeholder_wrapped = AsyncImageFile(thumbnail_placeholder)
-
-                thumbnail=thumbnail_placeholder_wrapped
+                thumbnail_placeholder = super().get_thumbnail(
+                    placeholder_image, geometry_string, **options
+                )
+                thumbnail = AsyncImageFile(thumbnail_placeholder)
             else:
-                thumbnail=placeholder_image
-
+                thumbnail = placeholder_image
         else:
             thumbnail.name = file_.name
-            
 
-        # Start async thumbnail generation task
-        job = create_thumbnail.delay(file_.name, geometry_string, options)
+        # Only enqueue one pending generation per thumbnail name.
+        # cache.add is atomic: returns True only if the key was absent.
+        lock_timeout = at_settings.ASYNC_THUMBNAILS_TASK_LOCK_TIMEOUT
+        if cache.add(pending_lock_key(name), 1, lock_timeout):
+            create_thumbnail.delay(file_.name, geometry_string, options, thumbnail_name=name)
+
         return thumbnail

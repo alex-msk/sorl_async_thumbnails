@@ -33,7 +33,11 @@ ASYNC_THUMBNAILS_PLACEHOLDER = True  # Use placeholder during generation
 ASYNC_THUMBNAILS_PLACEHOLDER_STATICFILE = 'placeholder.jpg'  # Path to placeholder image
 ASYNC_THUMBNAILS_GENERATE_PLACEHOLDER_THUMB = True  # Generate thumbnail for placeholder
 ASYNC_THUMBNAILS_STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'  # Storage for placeholder
+ASYNC_THUMBNAILS_TASK_LOCK_TIMEOUT = 300  # Seconds to suppress duplicate Celery tasks for the same thumbnail
 ```
+
+Use a shared Django cache (Redis/Memcached) in multi-worker setups so the pending-task lock works across processes.
+
 
 ## Usage
 
