@@ -58,15 +58,6 @@ class AsyncThumbnailBackend(ThumbnailBackend):
             cached_wrapped.is_available = True
             return cached_wrapped
 
-        # Thumbnail file exists but kvstore entry is missing (cleared cache,
-        # another worker, etc.). Rehydrate sync without enqueueing Celery.
-        if not settings.THUMBNAIL_FORCE_OVERWRITE and thumbnail.exists():
-            synced = super().get_thumbnail(source, geometry_string, **options)
-            synced_wrapped = synced
-            synced_wrapped.__class__ = AsyncImageFile
-            synced_wrapped.is_available = True
-            return synced_wrapped
-
         # Return placeholder while generation runs in the background
         if at_settings.ASYNC_THUMBNAILS_PLACEHOLDER:
             static_storage = at_settings.ASYNC_THUMBNAILS_STATICFILES_STORAGE
@@ -86,12 +77,26 @@ class AsyncThumbnailBackend(ThumbnailBackend):
             else:
                 thumbnail = placeholder_image
         else:
-            thumbnail.name = file_.name
+            # Serve the original until the thumbnail is ready. Taken from
+            # ``source`` rather than ``file_``, which may be a plain string.
+            thumbnail = AsyncImageFile(source)
 
-        # Only enqueue one pending generation per thumbnail name.
-        # cache.add is atomic: returns True only if the key was absent.
+        # A missing kvstore entry does not mean the file is missing -- a cleared
+        # cache or a fresh kvstore is enough -- but checking storage here would
+        # cost a request per image per render. sorl's sync path in the task does
+        # that check once, in the worker, and rewrites the kvstore entry.
+        #
+        # Only enqueue one pending generation per thumbnail name: cache.add is
+        # atomic and returns True only if the key was absent. Without it every
+        # render before the task finishes queues another copy of the same job.
         lock_timeout = at_settings.ASYNC_THUMBNAILS_TASK_LOCK_TIMEOUT
         if cache.add(pending_lock_key(name), 1, lock_timeout):
-            create_thumbnail.delay(file_.name, geometry_string, options, thumbnail_name=name)
+            create_thumbnail.delay(
+                source.name,
+                geometry_string,
+                options,
+                thumbnail_name=name,
+                storage=source.serialize_storage(),
+            )
 
         return thumbnail
